@@ -53,6 +53,16 @@ pub async fn set_up(config: &Config) -> eyre::Result<()> {
     // address as their source, which the kernel otherwise takes for a spoof. Its router drops
     // packets from peers with such a source.
     write_interface_sysctl(&format!("ipv4/conf/{name}/accept_local"), "1")?;
+    // cynet's own router filters incoming sources by `mesh` and drops local ones. Leaving strict
+    // reverse-path filtering on would drop ICMPv4 errors from addressless transit nodes (sourced
+    // from 192.0.0.8) and packets when `kernel_routes` is false.
+    write_interface_sysctl(&format!("ipv4/conf/{name}/rp_filter"), "0")?;
+    if read_sysctl("ipv4/conf/all/rp_filter").as_deref() == Some("1") {
+        tracing::warn!(
+            "net.ipv4.conf.all.rp_filter is 1, which overrides {name}'s setting and can drop \
+             ICMPv4 errors from addressless nodes or packets with kernel_routes = false"
+        );
+    }
 
     for address in &config.addresses {
         add_address(&handle, index, *address)
@@ -124,12 +134,17 @@ fn write_interface_sysctl(path: &str, value: &str) -> eyre::Result<()> {
     }
 }
 
+/// Reads a sysctl under `/proc/sys/net`, trimmed, if it can be read.
+fn read_sysctl(path: &str) -> Option<String> {
+    fs::read_to_string(format!("/proc/sys/net/{path}"))
+        .ok()
+        .map(|value| value.trim().to_owned())
+}
+
 /// Warns if the kernel won't forward traffic for the attached networks, which it has to do, as
 /// cynet has no socket on them.
 pub fn warn_if_not_forwarding(config: &Config) {
-    let enabled = |path: &str| {
-        fs::read_to_string(format!("/proc/sys/net/{path}")).is_ok_and(|value| value.trim() != "0")
-    };
+    let enabled = |path: &str| read_sysctl(path).is_some_and(|value| value != "0");
 
     if config
         .attached

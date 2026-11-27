@@ -2367,6 +2367,10 @@ fn snapshots_smooth_metrics_up_to_the_time_asked_for() {
     assert!((300..396).contains(&smoothed), "{smoothed}");
     let (_, smoothed, _) = route_at(&net, net.now + Duration::from_secs(600));
     assert_eq!(smoothed, 396);
+
+    // An earlier time is ignored, as in mutating methods, rather than wrapping the timestamp delta.
+    let (_, smoothed, _) = route_at(&net, net.now - Duration::from_secs(1));
+    assert_eq!(smoothed, 196);
 }
 
 /// Sets up node 0 with neighbours 8 and 9, which announce P once each, with an interval

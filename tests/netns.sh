@@ -491,15 +491,33 @@ expect "and of the IPv6 one" 'skipping the kernel route for fd50::/48' "$output"
 wait_until 30 ping_ok x fd50::3 >/dev/null
 output=$(in_ns x ping -c1 -W2 -t1 10.50.0.3 2>&1)
 expect "IPv4 errors from Y come from the dummy address" 'From 192\.0\.0\.8 .*Time to live exceeded' "$output"
+# Expands an IPv6 address to 32 lowercase hex digits.
+expand_ipv6() {
+    local addr=$1
+    local left=$addr right=""
+    if [[ $addr == *::* ]]; then
+        left=${addr%%::*}
+        right=${addr#*::}
+    fi
+    local -a l=() r=()
+    [[ -n $left ]] && IFS=: read -ra l <<<"$left"
+    [[ -n $right ]] && IFS=: read -ra r <<<"$right"
+    local zeros=$((8 - ${#l[@]} - ${#r[@]}))
+    local out="" group i
+    for group in "${l[@]+"${l[@]}"}"; do printf -v out '%s%04x' "$out" "0x$group"; done
+    for ((i = 0; i < zeros; i++)); do out+=0000; done
+    for group in "${r[@]+"${r[@]}"}"; do printf -v out '%s%04x' "$out" "0x$group"; done
+    echo "$out"
+}
+
 output=$(in_ns x ping -c1 -W2 -t1 fd50::3 2>&1)
-expect "IPv6 errors from Y come from the dummy prefix" 'From 100::1:[0-9a-f:]+ .*Time exceeded' "$output"
+expect "IPv6 errors from Y come from the dummy prefix" 'From (100::1:|100:0:0:1:)[0-9a-f:]+ .*Time exceeded' "$output"
 router_id=$(in_ns y "$CYNET" show cyn-y | sed -nE 's/^  router-id: ([0-9a-f]+), .*/\1/p')
-tail=$(sed -E 's/.*From 100::1:([0-9a-f:]+).*/\1/' <<<"$(grep -E 'From 100::1' <<<"$output")")
-as_hex=$(tr -d ':' <<<"$(sed -E 's/(^|:)([0-9a-f]{3})(:|$)/\10\2\3/g; s/(^|:)([0-9a-f]{2})(:|$)/\100\2\3/g; s/(^|:)([0-9a-f])(:|$)/\1000\2\3/g' <<<"$tail")")
-if [[ $as_hex == "$router_id" ]]; then
+source_addr=$(sed -nE 's/.*From ([0-9a-f:]+) .*Time exceeded.*/\1/p' <<<"$output" | head -n1)
+if [[ -n $source_addr && $(expand_ipv6 "$source_addr") == "0100000000000001$router_id" ]]; then
     pass "that address carries Y's router-id, as cynet show reports it"
 else
-    fail "that address carries Y's router-id" "from ping: $tail, from cynet show: $router_id"
+    fail "that address carries Y's router-id" "from ping: $source_addr, from cynet show: $router_id"
 fi
 
 echo "a gateway with no addresses"

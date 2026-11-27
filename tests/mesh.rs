@@ -96,6 +96,7 @@ struct NodeSpec {
     id: u8,
     port: u16,
     mtu: u16,
+    reresolve_secs: Option<u64>,
     addresses: Vec<&'static str>,
     mesh: Vec<&'static str>,
     attached: Vec<&'static str>,
@@ -115,6 +116,7 @@ impl NodeSpec {
             id,
             port,
             mtu: 1400,
+            reresolve_secs: None,
             addresses,
             mesh: MESH.to_vec(),
             attached: vec![],
@@ -130,6 +132,9 @@ impl NodeSpec {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let reresolve = self
+            .reresolve_secs
+            .map_or_else(String::new, |secs| format!("reresolve_secs = {secs}\n"));
         let mut text = format!(
             "[interface]\n\
              mtu = {}\n\
@@ -137,6 +142,7 @@ impl NodeSpec {
              [wireguard]\n\
              private_key = \"{}\"\n\
              listen_port = {}\n\
+             {reresolve}\
              [routing]\n\
              mesh = [{}]\n\
              attached = [{}]\n\
@@ -615,37 +621,46 @@ async fn martian_prefixes_do_not_spread_and_link_local_traffic_stays_out() {
     b.expect_silence().await;
 }
 
-/// A hostname is looked up when the node starts, and traffic flows.
+/// A hostname is looked up in the background when the node starts, and traffic flows, even when
+/// periodic re-resolution is disabled (`reresolve_secs = 0`).
 #[tokio::test(flavor = "multi_thread")]
 async fn hostname_endpoints_are_resolved() {
-    let (port_a, port_b) = (free_port(), free_port());
+    for reresolve_secs in [None, Some(0)] {
+        let (port_a, port_b) = (free_port(), free_port());
 
-    let mut b = TestNode::start(&NodeSpec::new(
-        2,
-        port_b,
-        vec!["10.42.0.2"],
-        vec![(1, None)],
-    ))
-    .await;
-    let a = TestNode::start(&NodeSpec::new(
-        1,
-        port_a,
-        vec!["10.42.0.1"],
-        vec![(2, Some(format!("localhost:{port_b}")))],
-    ))
-    .await;
+        let mut b = TestNode::start(&NodeSpec::new(
+            2,
+            port_b,
+            vec!["10.42.0.2"],
+            vec![(1, None)],
+        ))
+        .await;
+        let a = TestNode::start(&NodeSpec {
+            reresolve_secs,
+            ..NodeSpec::new(
+                1,
+                port_a,
+                vec!["10.42.0.1"],
+                vec![(2, Some(format!("localhost:{port_b}")))],
+            )
+        })
+        .await;
 
-    let peers = a.node.device().peers().await;
-    let endpoint = peers[0].peer.endpoint.expect("the endpoint should be set");
-    assert_eq!(endpoint.port(), port_b);
-    assert!(endpoint.ip().is_loopback());
+        // Node B has no endpoint for node A until it hears from it.
+        a.wait_for_route("10.42.0.2/32", 2).await;
+        b.wait_for_route("10.42.0.1/32", 1).await;
 
-    // Node B has no endpoint for node A until it hears from it.
-    a.wait_for_route("10.42.0.2/32", 2).await;
-    b.wait_for_route("10.42.0.1/32", 1).await;
+        let peers = a.node.device().peers().await;
+        let endpoint = peers[0].peer.endpoint.expect("the endpoint should be set");
+        assert_eq!(endpoint.port(), port_b);
+        assert!(endpoint.ip().is_loopback());
 
-    a.send(&ipv4("10.42.0.1", "10.42.0.2", 64, 100)).await;
-    assert_eq!(b.recv().await.len(), 120);
+        a.send(&ipv4("10.42.0.1", "10.42.0.2", 64, 100)).await;
+        assert_eq!(b.recv().await.len(), 120);
+
+        a.node.stop().await;
+        b.node.stop().await;
+    }
 }
 
 /// Starts a chain of three nodes, A - B - C, on the IPv4 mesh, where node A is attached to

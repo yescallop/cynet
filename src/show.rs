@@ -12,13 +12,13 @@ use std::{
     fmt::Write as _,
     fs,
     io::{self, ErrorKind, IsTerminal},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
-use eyre::{Context, ContextCompat, bail};
+use eyre::{Context, ContextCompat, bail, ensure};
 use gotatun::{
     device::{Device, DeviceTransports, configure::PeerStats},
     x25519::PublicKey,
@@ -29,8 +29,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     sync::mpsc,
-    task::JoinHandle,
-    time::{Instant, timeout},
+    task::{JoinHandle, JoinSet},
+    time::{Instant, sleep, timeout},
 };
 
 use crate::{
@@ -39,7 +39,7 @@ use crate::{
         driver::{self, Input},
         snapshot::{NeighbourSnapshot, PrefixStatus, RouteSnapshot, Snapshot},
     },
-    config::encode_key,
+    config::{encode_key, valid_interface_name},
     conflicts::{ConflictLog, Ongoing},
 };
 
@@ -48,6 +48,12 @@ const SOCKET_DIR: &str = "/run/cynet";
 
 /// How long to wait for a daemon to reply, and for a client to ask.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The most `cynet show` clients served at once.
+const MAX_CLIENTS: usize = 16;
+
+/// How long to wait before retrying `accept` after a transient error.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// The most that is read of what a client sends, which is ignored, as there is only one status to
 /// give. Older clients send `verbose\n`, to ask for what that status now is.
@@ -416,34 +422,80 @@ pub struct ShowServer {
 impl ShowServer {
     /// Starts serving on the interface's socket, replacing any left behind by a crash.
     pub fn start<T: DeviceTransports>(name: &str, status: Status<T>) -> eyre::Result<Self> {
-        fs::create_dir_all(SOCKET_DIR)
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(SOCKET_DIR)
             .wrap_err_with(|| format!("failed to create {SOCKET_DIR}"))?;
+        fs::set_permissions(SOCKET_DIR, fs::Permissions::from_mode(0o700))
+            .wrap_err_with(|| format!("failed to restrict {SOCKET_DIR}"))?;
 
         let path = socket_path(name);
         let _ = fs::remove_file(&path);
         let listener = UnixListener::bind(&path)
             .wrap_err_with(|| format!("failed to bind {}", path.display()))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .wrap_err_with(|| format!("failed to restrict {}", path.display()))?;
+        if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&path);
+            return Err(error).wrap_err_with(|| format!("failed to restrict {}", path.display()));
+        }
 
-        let name = name.to_owned();
-        let task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                read_request(&mut stream).await;
-                let text = match status.text(&name).await {
+        let name: Arc<str> = Arc::from(name);
+        let status = Arc::new(status);
+        let task = tokio::spawn(serve_listener(listener, move || {
+            let status = status.clone();
+            let name = name.clone();
+            async move {
+                match status.text(&name).await {
                     Ok(text) => text,
                     Err(error) => format!("error: {error:#}\n"),
-                };
-                // A client that doesn't read gets nothing more than this one try.
-                let write = async {
-                    let _ = stream.write_all(text.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                };
-                let _ = timeout(REPLY_TIMEOUT, write).await;
+                }
             }
-        });
+        }));
 
         Ok(Self { path, task })
+    }
+}
+
+/// Accepts connections on `listener` and serves each client concurrently, up to [`MAX_CLIENTS`].
+async fn serve_listener<F, Fut>(listener: UnixListener, render: F)
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = String> + Send + 'static,
+{
+    let render = Arc::new(render);
+    let mut clients = JoinSet::new();
+
+    loop {
+        let accepted = if clients.len() >= MAX_CLIENTS {
+            clients.join_next().await;
+            continue;
+        } else {
+            tokio::select! {
+                Some(_) = clients.join_next(), if !clients.is_empty() => continue,
+                accepted = listener.accept() => accepted,
+            }
+        };
+
+        let (mut stream, _) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tracing::warn!("failed to accept a `cynet show` connection: {error}");
+                sleep(ACCEPT_RETRY_DELAY).await;
+                continue;
+            }
+        };
+
+        let render = render.clone();
+        clients.spawn(async move {
+            read_request(&mut stream).await;
+            let text = render().await;
+            // A client that doesn't read gets nothing more than this one try.
+            let write = async {
+                let _ = stream.write_all(text.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            };
+            let _ = timeout(REPLY_TIMEOUT, write).await;
+        });
     }
 }
 
@@ -513,7 +565,13 @@ fn socket_paths() -> eyre::Result<Vec<PathBuf>> {
 /// Prints the status of the named interface, or of every running one.
 pub async fn show(name: Option<&str>) -> eyre::Result<()> {
     let paths = match name {
-        Some(name) => vec![socket_path(name)],
+        Some(name) => {
+            ensure!(
+                valid_interface_name(name),
+                "invalid interface name {name:?}"
+            );
+            vec![socket_path(name)]
+        }
         None => socket_paths()?,
     };
 

@@ -15,7 +15,7 @@ use tokio::{
 
 use super::{
     format_age, format_bytes, format_conflicts, format_neighbour, format_status, read_request,
-    read_status, short_key, strip_colors,
+    read_status, serve_listener, short_key, show, strip_colors,
 };
 use crate::{
     babel::{
@@ -470,4 +470,33 @@ async fn unusable_path_is_an_error() {
     fs::remove_file(&file).unwrap();
 
     assert!(format!("{:#}", text.unwrap_err()).contains("failed to read"));
+}
+
+#[tokio::test]
+async fn show_rejects_invalid_interface_names() {
+    for name in ["", ".", "..", "all", "default", "../cyn0", "/tmp/cyn0"] {
+        let error = format!("{:#}", show(Some(name)).await.unwrap_err());
+        assert!(error.contains("invalid interface name"), "{name}: {error}");
+    }
+}
+
+/// A client that connects without closing its write half must not hold up other clients.
+#[tokio::test(start_paused = true)]
+async fn silent_client_does_not_block_other_clients() {
+    let path = socket_path("concurrent");
+    let listener = UnixListener::bind(&path).unwrap();
+    let server = tokio::spawn(serve_listener(listener, || async { "status\n".to_owned() }));
+
+    // Keep this client open without shutting down its write half.
+    let _silent = UnixStream::connect(&path).await.unwrap();
+
+    // Another client gets its reply right away, well before the silent client times out.
+    let text = tokio::time::timeout(Duration::from_millis(500), read_status(&path))
+        .await
+        .expect("a second client should not wait for a silent one")
+        .unwrap();
+    assert_eq!(text.as_deref(), Some("status\n"));
+
+    server.abort();
+    fs::remove_file(&path).unwrap();
 }

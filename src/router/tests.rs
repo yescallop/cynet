@@ -1049,6 +1049,19 @@ fn only_icmp_errors_may_come_from_a_dummy_source() {
     assert_eq!(f.route_a(&error("192.0.0.9", ICMP, 11)), Got::Consumed);
     assert_eq!(f.route_a(&error("10.99.0.1", ICMP, 11)), Got::Consumed);
 
+    // Fragmented IPv4 packets from the dummy address are not accepted as ICMP errors.
+    for flags_and_offset in [MF, MF | 1, 8] {
+        let mut packet = V4::new("192.0.0.8", "10.42.0.1");
+        packet.protocol = ICMP;
+        packet.flags_and_offset = flags_and_offset;
+        packet.payload = vec![11, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            f.route_a(&packet.bytes()),
+            Got::Consumed,
+            "flags_and_offset {flags_and_offset:#x}"
+        );
+    }
+
     let error = |source, next_header, ty: u8| {
         let mut packet = V6::new(source, "fd42::1");
         packet.next_header = next_header;

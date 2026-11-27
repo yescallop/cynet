@@ -24,8 +24,8 @@ pub enum Input<K> {
     AddNeighbour(K),
     /// Removes a neighbour, if it is known (see [`State::remove_neighbour`]).
     RemoveNeighbour(K),
-    /// Handles a Babel packet from a neighbour, which is added first if it is unknown: a peer can
-    /// get in touch while this node is still looking up endpoints, before adding its neighbours.
+    /// Handles a Babel packet from a neighbour, which is added first if it is unknown: a peer
+    /// without an endpoint yet can get in touch before it is added.
     Packet {
         /// The neighbour it came from.
         from: K,

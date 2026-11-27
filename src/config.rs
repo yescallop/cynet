@@ -56,6 +56,10 @@ use crate::{
     router::local_prefixes,
 };
 
+/// The largest MTU allowed, in octets. `gotatun`'s TUN reader reads into 4096-byte pooled buffers,
+/// so a larger packet would be truncated.
+const MAX_MTU: u16 = 4096;
+
 /// The seconds between endpoint lookups, unless configured.
 const DEFAULT_RERESOLVE_SECS: u64 = 60;
 
@@ -202,19 +206,32 @@ pub struct Config {
 
 impl Config {
     /// Loads a configuration from a file, whose stem names the interface unless the file does.
+    /// A relative `wireguard.private_key_file` is resolved against the file's directory.
     pub fn load(path: &Path) -> eyre::Result<Self> {
         warn_if_world_accessible(path);
 
         let text = fs::read_to_string(path)
             .wrap_err_with(|| format!("failed to read {}", path.display()))?;
         let stem = path.file_stem().and_then(|stem| stem.to_str());
+        let base_dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
 
-        Self::parse(&text, stem).wrap_err_with(|| format!("invalid config {}", path.display()))
+        Self::parse_in(&text, stem, base_dir)
+            .wrap_err_with(|| format!("invalid config {}", path.display()))
     }
 
     /// Parses and validates a configuration. The interface is named `default_name` unless
     /// `text` names it.
     pub fn parse(text: &str, default_name: Option<&str>) -> eyre::Result<Self> {
+        Self::parse_in(text, default_name, None)
+    }
+
+    fn parse_in(
+        text: &str,
+        default_name: Option<&str>,
+        base_dir: Option<&Path>,
+    ) -> eyre::Result<Self> {
         // Only the message, as the error's own display quotes the line, which can hold a key.
         let raw: RawConfig = toml::from_str(text).map_err(|e| match e.span() {
             Some(span) => {
@@ -255,12 +272,16 @@ impl Config {
         ensure!(
             valid_interface_name(&name),
             "invalid interface name {name:?}: it should be 1 to 15 of the characters a-z, A-Z, 0-9, \
-             and _=+.-, as wg-quick requires"
+             and _=+.-, as wg-quick requires, and not \"all\" or \"default\""
         );
 
         let private_key = match (private_key, private_key_file) {
             (Some(key), None) => decode_key(&key).wrap_err("invalid wireguard.private_key")?,
             (None, Some(path)) => {
+                let path = match base_dir {
+                    Some(base) if path.is_relative() => base.join(&path),
+                    _ => path,
+                };
                 warn_if_world_accessible(&path);
                 let key = fs::read_to_string(&path)
                     .wrap_err_with(|| format!("failed to read {}", path.display()))?;
@@ -279,21 +300,38 @@ impl Config {
 
         let mtu = mtu.unwrap_or(Params::DEFAULT_MTU);
         ensure!(
-            mtu >= Params::MIN_MTU,
-            "interface.mtu should be at least {}",
+            (Params::MIN_MTU..=MAX_MTU).contains(&mtu),
+            "interface.mtu should be between {} and {MAX_MTU}",
             Params::MIN_MTU
         );
 
+        let mut seen_addresses = HashSet::new();
         for address in &addresses {
             ensure!(
                 !martian_prefix(IpNet::from(*address)),
                 "interface.addresses cannot include {address}"
             );
+            ensure!(
+                seen_addresses.insert(*address),
+                "interface.addresses lists {address} twice"
+            );
         }
+        let mut seen_attached = HashSet::new();
         for prefix in &attached {
             ensure!(
                 !martian_prefix(*prefix),
                 "routing.attached cannot include {prefix}"
+            );
+            let truncated = prefix.trunc();
+            ensure!(
+                seen_attached.insert(truncated),
+                "routing.attached lists {truncated} twice"
+            );
+            ensure!(
+                !(truncated.prefix_len() == truncated.max_prefix_len()
+                    && seen_addresses.contains(&truncated.addr())),
+                "routing.attached cannot repeat interface address {}",
+                truncated.addr()
             );
         }
         for prefix in &mesh {
@@ -398,28 +436,35 @@ pub fn encode_key(key: &[u8; 32]) -> String {
     BASE64_STANDARD.encode(key)
 }
 
-/// Checks a name against the rule of `wg-quick`, which also keeps it safe in a file path.
-fn valid_interface_name(name: &str) -> bool {
+/// Checks a name against the rule of `wg-quick`, which also keeps it safe in a file path, and
+/// excludes `all` and `default`, which collide with global sysctl directories under
+/// `/proc/sys/net/ipv{4,6}/conf`.
+pub(crate) fn valid_interface_name(name: &str) -> bool {
     (1..=15).contains(&name.len())
-        && name != "."
-        && name != ".."
+        && !matches!(name, "." | ".." | "all" | "default")
         && (name.bytes()).all(|b| b.is_ascii_alphanumeric() || b"_=+.-".contains(&b))
 }
 
 /// Parses `host:port`, `address:port` or `[address]:port`.
 fn parse_endpoint(endpoint: &str) -> eyre::Result<Endpoint> {
     if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+        ensure!(addr.port() != 0, "{endpoint:?} has an invalid port");
         return Ok(Endpoint::Address(addr));
     }
 
     let (host, port) = endpoint
         .rsplit_once(':')
         .ok_or_else(|| eyre!("{endpoint:?} should be host:port"))?;
-    let port = port
+    let port: u16 = port
         .parse()
         .map_err(|_| eyre!("{endpoint:?} has an invalid port"))?;
+    ensure!(port != 0, "{endpoint:?} has an invalid port");
     ensure!(
-        !host.is_empty() && !host.contains(':') && !host.contains('['),
+        !host.is_empty()
+            && !host.contains(':')
+            && !host.contains('[')
+            && !host.contains(']')
+            && !host.chars().any(char::is_whitespace),
         "{endpoint:?} should be host:port"
     );
 

@@ -167,10 +167,56 @@ fn zero_disables_reresolution() {
 #[test]
 fn interface_name_comes_from_the_file_unless_given() {
     assert!(error_of_without_name().contains("name is required"));
-    for name in ["", ".", "..", "a/b", "sixteen-letters1", "with space"] {
+    for name in [
+        "",
+        ".",
+        "..",
+        "all",
+        "default",
+        "a/b",
+        "sixteen-letters1",
+        "with space",
+    ] {
         let error = error_of(&config_with(&format!("name = {name:?}"), "", ""));
         assert!(error.contains("invalid interface name"), "{name}: {error}");
     }
+}
+
+#[test]
+fn duplicate_local_prefixes_are_rejected() {
+    let error = error_of(&config_with(
+        r#"addresses = ["10.42.0.1", "nonexclusive,10.42.0.1"]"#,
+        "",
+        "",
+    ));
+    assert!(error.contains("twice"), "{error}");
+
+    let error = error_of(&config_with(
+        "",
+        "",
+        r#"attached = ["192.168.7.1/24", "192.168.7.2/24"]"#,
+    ));
+    assert!(error.contains("twice"), "{error}");
+
+    let error = error_of(&config_with(
+        r#"addresses = ["10.42.0.1"]"#,
+        "",
+        r#"attached = ["10.42.0.1/32"]"#,
+    ));
+    assert!(error.contains("repeat interface address"), "{error}");
+
+    // An interface address inside a wider attached network is fine.
+    assert!(
+        Config::parse(
+            &config_with(
+                r#"addresses = ["10.42.0.1"]"#,
+                "",
+                r#"attached = ["10.42.0.0/24"]"#,
+            ),
+            Some("cyn0"),
+        )
+        .is_ok()
+    );
 }
 
 fn error_of_without_name() -> String {
@@ -372,9 +418,17 @@ fn reresolution_cannot_outpace_hellos() {
 }
 
 #[test]
-fn mtu_must_fit_ipv6() {
-    assert!(error_of(&config_with("mtu = 1279", "", "")).contains("mtu"));
-    assert!(Config::parse(&config_with("mtu = 1280", "", ""), Some("cyn0")).is_ok());
+fn mtu_must_be_within_bounds() {
+    for mtu in [1279, 4097, 65535] {
+        let error = error_of(&config_with(&format!("mtu = {mtu}"), "", ""));
+        assert!(error.contains("mtu"), "{mtu}: {error}");
+    }
+    for mtu in [1280, 4096] {
+        assert!(
+            Config::parse(&config_with(&format!("mtu = {mtu}"), "", ""), Some("cyn0")).is_ok(),
+            "{mtu}"
+        );
+    }
 }
 
 #[test]
@@ -427,6 +481,38 @@ fn private_key_can_come_from_a_file() {
         Some("cyn0"),
     );
     std::fs::remove_file(&path).unwrap();
+
+    assert_eq!(config.unwrap().private_key.to_bytes(), [1; 32]);
+}
+
+#[test]
+fn relative_private_key_file_is_resolved_against_the_config_directory() {
+    let (private, _) = keys(1);
+    let (_, peer) = keys(2);
+    let root = std::env::temp_dir().join(format!("cynet-test-relkey-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let key_path = root.join("node.key");
+    let config_path = root.join("cyn0.toml");
+    fs::write(&key_path, format!("{private}\n")).unwrap();
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+            [wireguard]
+            private_key_file = "node.key"
+
+            [routing]
+            mesh = []
+
+            [[peer]]
+            public_key = "{peer}"
+            "#
+        ),
+    )
+    .unwrap();
+
+    let config = Config::load(&config_path);
+    fs::remove_dir_all(&root).unwrap();
 
     assert_eq!(config.unwrap().private_key.to_bytes(), [1; 32]);
 }
@@ -488,7 +574,17 @@ fn endpoints_are_parsed() {
             port: 1
         })
     );
-    for endpoint in ["example.org", "example.org:port", ":51820", "fd00::1:51820"] {
+    for endpoint in [
+        "example.org",
+        "example.org:port",
+        "example.org:0",
+        "203.0.113.5:0",
+        "[2001:db8::1]:0",
+        "example.org]:51820",
+        "example org:51820",
+        ":51820",
+        "fd00::1:51820",
+    ] {
         assert!(endpoint_of(endpoint).is_err(), "{endpoint}");
     }
 }

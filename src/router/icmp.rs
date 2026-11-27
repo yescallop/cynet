@@ -116,6 +116,8 @@ pub fn is_dummy_error(packet: &IpPacket) -> bool {
         IpPacket::V4(packet) => {
             packet.header.source() == DUMMY_V4
                 && packet.header.protocol == IpNextProtocol::Icmp
+                && packet.header.fragment_offset() == 0
+                && !packet.header.more_fragments()
                 && first_payload_octet_v4(packet).is_some_and(is_error_type_v4)
         }
         IpPacket::V6(packet) => {

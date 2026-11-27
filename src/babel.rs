@@ -1135,6 +1135,7 @@ impl State {
     /// identified by what `external` returns for it. Unlike the methods that handle events, this
     /// is not cheap: it copies out the whole route table.
     pub fn snapshot<K>(&self, now: Instant, external: impl Fn(NeighKey) -> K) -> Snapshot<K> {
+        let now = now.max(self.timers.now());
         let (now, tau) = (timestamp(now), self.params.get_tau());
 
         let neighbours = (self.neigh_table.iter())
