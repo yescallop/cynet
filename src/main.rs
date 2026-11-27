@@ -7,7 +7,7 @@ use cynet::{
 };
 use eyre::Context;
 use gotatun::x25519::{PublicKey, StaticSecret};
-use rand::{TryRng, rngs::SysRng};
+use rand::{TryRngCore, rngs::OsRng};
 use tokio::runtime;
 use tracing_subscriber::EnvFilter;
 
@@ -42,7 +42,7 @@ enum Command {
 /// Returns 32 random octets from the operating system.
 fn random_key() -> eyre::Result<[u8; 32]> {
     let mut key = [0; 32];
-    SysRng
+    OsRng
         .try_fill_bytes(&mut key)
         .map_err(|error| eyre::eyre!("no random numbers: {error}"))?;
     Ok(key)

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use rand::{RngExt, SeedableRng, rngs::StdRng};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use super::*;
 

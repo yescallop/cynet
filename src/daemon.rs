@@ -125,7 +125,7 @@ where
         let mut device_peers = Vec::with_capacity(config.peers.len());
         for peer in &config.peers {
             let mut device_peer = Peer::new(peer.public_key);
-            device_peer.preshared_key = peer.preshared_key;
+            device_peer.preshared_key = peer.preshared_key.clone();
             match &peer.endpoint {
                 Some(Endpoint::Address(addr)) => {
                     device_peer.endpoint = Some(*addr);

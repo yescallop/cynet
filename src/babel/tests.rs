@@ -1,6 +1,6 @@
 use std::{array::from_ref, collections::BTreeMap, iter};
 
-use rand::{RngExt, SeedableRng, rngs::StdRng};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use super::*;
 

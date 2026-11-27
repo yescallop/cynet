@@ -47,7 +47,10 @@ use std::{
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Context, bail, ensure, eyre};
-use gotatun::x25519::{PublicKey, StaticSecret};
+use gotatun::{
+    noise::PresharedKey,
+    x25519::{PublicKey, StaticSecret},
+};
 use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, de};
 
@@ -169,7 +172,7 @@ pub struct PeerConfig {
     /// Its public key.
     pub public_key: PublicKey,
     /// A preshared key, if any.
-    pub preshared_key: Option<[u8; 32]>,
+    pub preshared_key: Option<PresharedKey>,
     /// Where it is reached, if known.
     pub endpoint: Option<Endpoint>,
 }
@@ -374,9 +377,8 @@ impl Config {
                     .as_deref()
                     .map(decode_key)
                     .transpose()
-                    .wrap_err_with(|| {
-                        format!("invalid preshared key of peer {}", peer.public_key)
-                    })?;
+                    .wrap_err_with(|| format!("invalid preshared key of peer {}", peer.public_key))?
+                    .map(PresharedKey::from);
                 let endpoint = peer
                     .endpoint
                     .as_deref()

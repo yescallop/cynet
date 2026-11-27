@@ -5,7 +5,10 @@ use std::{
     time::Duration,
 };
 
-use gotatun::x25519::{PublicKey, StaticSecret};
+use gotatun::{
+    noise::PresharedKey,
+    x25519::{PublicKey, StaticSecret},
+};
 use ipnet::IpNet;
 
 use super::{Config, Endpoint, decode_key, encode_key, modes_allow_others, world_accessible};
@@ -104,7 +107,13 @@ fn full_config() {
     assert_eq!(config.mesh[0], "10.42.0.0/16".parse().unwrap());
     assert_eq!(config.attached[0], "192.168.7.0/24".parse().unwrap());
     assert_eq!(config.peers.len(), 2);
-    assert_eq!(config.peers[0].preshared_key, Some([4; 32]));
+    assert_eq!(
+        config.peers[0]
+            .preshared_key
+            .as_ref()
+            .map(PresharedKey::as_bytes),
+        Some(&[4; 32])
+    );
     assert_eq!(
         config.peers[0].endpoint,
         Some(Endpoint::Host {
@@ -130,7 +139,7 @@ fn defaults() {
     assert!(config.kernel_routes);
     assert!(config.attached.is_empty());
     assert_eq!(config.peers[0].endpoint, None);
-    assert_eq!(config.peers[0].preshared_key, None);
+    assert!(config.peers[0].preshared_key.is_none());
 }
 
 #[test]
@@ -747,5 +756,11 @@ fn example_config_is_valid() {
     assert_eq!(config.name, "cyn0");
     assert_eq!(config.private_key.to_bytes(), [1; 32]);
     assert_eq!(config.peers.len(), 2);
-    assert_eq!(config.peers[0].preshared_key, Some([4; 32]));
+    assert_eq!(
+        config.peers[0]
+            .preshared_key
+            .as_ref()
+            .map(PresharedKey::as_bytes),
+        Some(&[4; 32])
+    );
 }
