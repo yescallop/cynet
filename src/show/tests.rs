@@ -1,21 +1,26 @@
 use std::{
     collections::HashSet,
-    fs,
+    fs, future,
     os::unix::net,
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use gotatun::x25519::{PublicKey, StaticSecret};
 use ipnet::IpNet;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     net::{UnixListener, UnixStream},
+    sync::Notify,
 };
 
 use super::{
-    format_age, format_bytes, format_conflicts, format_neighbour, format_status, read_request,
-    read_status, serve_listener, short_key, show, strip_colors,
+    format_age, format_bytes, format_conflicts, format_neighbour, format_status, read_status,
+    serve_listener, short_key, show, strip_colors,
 };
 use crate::{
     babel::{
@@ -392,7 +397,6 @@ async fn status_comes_from_a_running_daemon() {
     let listener = UnixListener::bind(&path).unwrap();
     let daemon = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        read_request(&mut stream).await;
         stream.write_all(b"status\n").await.unwrap();
     });
 
@@ -401,31 +405,6 @@ async fn status_comes_from_a_running_daemon() {
     fs::remove_file(&path).unwrap();
 
     assert_eq!(text.unwrap().unwrap(), "status\n");
-}
-
-/// Whatever a client says, it gets the status, including an older one asking for the verbose one.
-#[tokio::test]
-async fn every_request_gets_the_status() {
-    for request in [&b"verbose\n"[..], b"nonsense\n", &[b'x'; 64]] {
-        let (mut daemon, mut client) = UnixStream::pair().unwrap();
-        client.write_all(request).await.unwrap();
-        client.shutdown().await.unwrap();
-
-        read_request(&mut daemon).await;
-        daemon.write_all(b"status\n").await.unwrap();
-        drop(daemon);
-
-        let mut text = String::new();
-        client.read_to_string(&mut text).await.unwrap();
-        assert_eq!(text, "status\n", "{request:?}");
-    }
-}
-
-/// So does a client that keeps quiet without closing its side, such as `socat`, in the end.
-#[tokio::test(start_paused = true)]
-async fn silent_clients_get_the_status_in_the_end() {
-    let (mut daemon, _client) = UnixStream::pair().unwrap();
-    read_request(&mut daemon).await;
 }
 
 /// A crash leaves the socket behind, with nothing listening on it.
@@ -480,20 +459,34 @@ async fn show_rejects_invalid_interface_names() {
     }
 }
 
-/// A client that connects without closing its write half must not hold up other clients.
+/// A slow client must not hold up other clients.
 #[tokio::test(start_paused = true)]
-async fn silent_client_does_not_block_other_clients() {
+async fn slow_client_does_not_block_other_clients() {
     let path = socket_path("concurrent");
     let listener = UnixListener::bind(&path).unwrap();
-    let server = tokio::spawn(serve_listener(listener, || async { "status\n".to_owned() }));
+    let first = Arc::new(AtomicBool::new(true));
+    let started = Arc::new(Notify::new());
+    let started_clone = started.clone();
+    let server = tokio::spawn(serve_listener(listener, move || {
+        let is_first = first.swap(false, Ordering::SeqCst);
+        let started = started_clone.clone();
+        async move {
+            if is_first {
+                started.notify_one();
+                future::pending::<()>().await;
+            }
+            "status\n".to_owned()
+        }
+    }));
 
-    // Keep this client open without shutting down its write half.
-    let _silent = UnixStream::connect(&path).await.unwrap();
+    // Keep the first client stuck in flight while a second one connects.
+    let _slow = UnixStream::connect(&path).await.unwrap();
+    started.notified().await;
 
-    // Another client gets its reply right away, well before the silent client times out.
+    // Another client gets its reply right away.
     let text = tokio::time::timeout(Duration::from_millis(500), read_status(&path))
         .await
-        .expect("a second client should not wait for a silent one")
+        .expect("a second client should not wait for a slow one")
         .unwrap();
     assert_eq!(text.as_deref(), Some("status\n"));
 

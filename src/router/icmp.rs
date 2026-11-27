@@ -208,12 +208,12 @@ fn skip_extension_headers(packet: &Ipv6) -> Option<(IpNextProtocol, usize, u16)>
         if next_header == IpNextProtocol::Ipv6NoNxt {
             return None;
         }
-        let [this_next, this_len] = *bytes.get(start..start + 2)?.first_chunk()?;
+        let [this_next, this_len] = *bytes.get(start..)?.first_chunk()?;
 
         let header_len = match next_header {
             IpNextProtocol::Ipv6Frag => {
-                let field = bytes.get(start + 2..start + 4)?;
-                fragment_offset = u16::from_be_bytes([field[0], field[1]]);
+                let field = *bytes.get(start + 2..)?.first_chunk()?;
+                fragment_offset = u16::from_be_bytes(field);
                 // A fragment other than the first has no next header to look at.
                 if fragment_offset & !0x7 != 0 {
                     break;

@@ -148,6 +148,39 @@ fn a_conflict_ends_with_no_report_for_the_expiry_time() {
 }
 
 #[test]
+fn a_report_after_expiry_starts_a_new_conflict_even_before_expire_runs() {
+    let start = Instant::now();
+    let mut log = ConflictLog::new(EXPIRY);
+    let learnt = key(1, Seen::Learnt);
+
+    assert_eq!(
+        log.record(prefix(), alerted(2), neighbour(1), start),
+        Some(LogLine::Started {
+            key: learnt,
+            hops: 2
+        })
+    );
+    // Advance past expiry without calling `expire()`, as can happen between periodic checks.
+    let later = start + EXPIRY;
+    assert!(log.ongoing(later).is_empty());
+    assert_eq!(
+        log.record(prefix(), alerted(5), neighbour(1), later),
+        Some(LogLine::Started {
+            key: learnt,
+            hops: 5
+        })
+    );
+    assert_eq!(
+        log.ongoing(later),
+        [Ongoing {
+            key: learnt,
+            hops: 5,
+            since: later,
+        }]
+    );
+}
+
+#[test]
 fn the_nearest_distance_reported_is_kept() {
     let start = Instant::now();
     let mut log = ConflictLog::new(EXPIRY);

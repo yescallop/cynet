@@ -1,7 +1,7 @@
 use std::{
     future, io, iter,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -13,7 +13,7 @@ use gotatun::{
     x25519::{PublicKey, StaticSecret},
 };
 use tokio::{
-    sync::{Mutex, mpsc, oneshot},
+    sync::{mpsc, oneshot},
     time::{Instant, timeout},
 };
 
@@ -137,36 +137,27 @@ async fn initial_lookup_retries_with_backoff_and_stops_when_reresolve_disabled()
     let (inputs, mut inputs_rx) = mpsc::channel(8);
 
     let target = addr("203.0.113.5:51820");
-    let times = Arc::new(Mutex::new(Vec::new()));
-    let times_clone = times.clone();
+    let mut times = Vec::new();
     let mut attempt = 0usize;
 
     let peer = HostPeer {
         public_key: peer_key,
         host: "peer.example.com".to_owned(),
         port: 51820,
-        last_rx_bytes: 0,
     };
 
-    resolve_peer_endpoint_with(
-        device.clone(),
-        inputs,
-        peer,
-        None,
-        async move |_host, _port| {
-            times_clone.lock().await.push(Instant::now());
-            attempt += 1;
-            match attempt {
-                // Empty result counts as not yet resolved.
-                2 => Ok(Vec::new()),
-                1..=8 => Err(io::Error::other("temporary DNS failure")),
-                _ => Ok(vec![target]),
-            }
-        },
-    )
+    resolve_peer_endpoint_with(device.clone(), inputs, peer, None, async |_host, _port| {
+        times.push(Instant::now());
+        attempt += 1;
+        match attempt {
+            // Empty result counts as not yet resolved.
+            2 => Ok(Vec::new()),
+            1..=8 => Err(io::Error::other("temporary DNS failure")),
+            _ => Ok(vec![target]),
+        }
+    })
     .await;
 
-    let times = times.lock().await;
     let gaps: Vec<_> = times.windows(2).map(|w| w[1] - w[0]).collect();
     assert_eq!(gaps, [1, 2, 4, 8, 16, 32, 60, 60].map(Duration::from_secs));
 
@@ -201,7 +192,6 @@ async fn initial_lookup_backoff_caps_at_reresolve_interval_and_reresolves_quiet_
         public_key: peer_key,
         host: "peer.example.com".to_owned(),
         port: 51820,
-        last_rx_bytes: 0,
     };
 
     let task = tokio::spawn(resolve_peer_endpoint_with(
@@ -210,7 +200,7 @@ async fn initial_lookup_backoff_caps_at_reresolve_interval_and_reresolves_quiet_
         peer,
         Some(Duration::from_secs(15)),
         async move |_host, _port| {
-            times_clone.lock().await.push(Instant::now());
+            times_clone.lock().unwrap().push(Instant::now());
             attempt += 1;
             match attempt {
                 1..=5 => Err(io::Error::other("temporary DNS failure")),
@@ -231,8 +221,9 @@ async fn initial_lookup_backoff_caps_at_reresolve_interval_and_reresolves_quiet_
     done_rx.await.unwrap();
     task.abort();
 
-    let times = times.lock().await;
-    let gaps: Vec<_> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    let gaps: Vec<_> = (times.lock().unwrap().windows(2))
+        .map(|w| w[1] - w[0])
+        .collect();
     assert_eq!(
         gaps,
         [1, 2, 4, 8, 15, 15, 15, 15, 15].map(Duration::from_secs)
@@ -276,7 +267,6 @@ async fn roaming_during_lookup_is_not_overwritten() {
             public_key: public(2),
             host: "peer.example.com".to_owned(),
             port: 51820,
-            last_rx_bytes: 0,
         };
 
         let stale_dns = addr("198.51.100.9:51820");

@@ -338,7 +338,7 @@ expect "a kernel route for each mesh prefix" '192\.168\.7\.0/24' "$output"
 expect_not "and no warning of a skipped one" 'skipping the kernel route' "$(cat "$WORK/a.log")"
 expect "including the one that the addresses are in" '10\.42\.0\.0/16' "$output"
 expect_not "no routes for individual mesh nodes" '10\.42\.0\.4' "$output"
-output=$(in_ns a sysctl -n net.ipv4.ip_forward 2>&1 || in_ns a cat /proc/sys/net/ipv4/ip_forward)
+output=$(in_ns a cat /proc/sys/net/ipv4/ip_forward)
 expect "kernel forwarding is off on A" '^0$' "$output"
 output=$(in_ns b cat /proc/sys/net/ipv4/ip_forward)
 expect "kernel forwarding is off on B" '^0$' "$output"

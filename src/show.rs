@@ -46,7 +46,7 @@ use crate::{
 /// The directory of the sockets, one per interface.
 const SOCKET_DIR: &str = "/run/cynet";
 
-/// How long to wait for a daemon to reply, and for a client to ask.
+/// How long to wait for a daemon to reply, and for a client to read the reply.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The most `cynet show` clients served at once.
@@ -54,10 +54,6 @@ const MAX_CLIENTS: usize = 16;
 
 /// How long to wait before retrying `accept` after a transient error.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
-
-/// The most that is read of what a client sends, which is ignored, as there is only one status to
-/// give. Older clients send `verbose\n`, to ask for what that status now is.
-const MAX_REQUEST: u64 = 64;
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -145,15 +141,16 @@ fn format_status(
     );
     let _ = writeln!(out, "  {BOLD}uptime{RESET}: {}", format_age(uptime));
 
-    let mut peers: Vec<_> = peers.iter().collect();
-    peers.sort_unstable_by_key(|peer| encode_key(peer.peer.public_key.as_bytes()));
+    let mut peers: Vec<_> = (peers.iter())
+        .map(|peer| (encode_key(peer.peer.public_key.as_bytes()), peer))
+        .collect();
+    peers.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 
-    for peer in peers {
+    for (encoded_key, peer) in peers {
         let key = &peer.peer.public_key;
         let _ = writeln!(
             out,
-            "\n{YELLOW}{BOLD}peer{RESET}: {YELLOW}{}{RESET}",
-            encode_key(key.as_bytes())
+            "\n{YELLOW}{BOLD}peer{RESET}: {YELLOW}{encoded_key}{RESET}"
         );
         if let Some(endpoint) = peer.peer.endpoint {
             let _ = writeln!(out, "  {BOLD}endpoint{RESET}: {endpoint}");
@@ -182,14 +179,14 @@ fn format_status(
     }
 
     let _ = writeln!(out, "\n{CYAN}{BOLD}routes{RESET}:");
-    let width = (snapshot.prefixes.iter())
+    let prefix_lens: Vec<_> = (snapshot.prefixes.iter())
         .map(|entry| entry.prefix.to_string().len())
-        .max()
-        .unwrap_or(0);
-    for entry in &snapshot.prefixes {
+        .collect();
+    let width = prefix_lens.iter().copied().max().unwrap_or(0);
+    for (entry, prefix_len) in snapshot.prefixes.iter().zip(prefix_lens) {
         let prefix = format_prefix(entry.prefix);
         // Colors take up no space, so they can't count towards the width of the column.
-        let prefix_padding = width - entry.prefix.to_string().len();
+        let prefix_padding = width - prefix_len;
         // Beside the prefix go its status, if it has one other than a selected route, whether it is
         // nonexclusive, which a prefix that this node originates as nonexclusive, or whose routes
         // are all nonexclusive, says, and whether it has conflicts that go on, last.
@@ -487,7 +484,6 @@ where
 
         let render = render.clone();
         clients.spawn(async move {
-            read_request(&mut stream).await;
             let text = render().await;
             // A client that doesn't read gets nothing more than this one try.
             let write = async {
@@ -506,16 +502,6 @@ impl Drop for ShowServer {
     }
 }
 
-/// Waits for a client to close its side, which it does once it has asked, or to say too much, or
-/// for too long, and ignores what it says (see [`MAX_REQUEST`]). Reading it first saves an older
-/// client from losing the status: closing a socket with what the peer sent still unread can make
-/// the peer's next read fail with a reset.
-async fn read_request(stream: &mut UnixStream) {
-    let mut request = Vec::new();
-    let mut stream = stream.take(MAX_REQUEST);
-    let _ = timeout(REPLY_TIMEOUT, stream.read_to_end(&mut request)).await;
-}
-
 /// Reads one daemon's status, or returns `None` if it is not running: nothing is listening on a
 /// socket that a crash left behind, and a socket can be gone by the time it is read.
 async fn read_status(path: &Path) -> eyre::Result<Option<String>> {
@@ -532,8 +518,6 @@ async fn read_status(path: &Path) -> eyre::Result<Option<String>> {
             }
             Err(error) => return Err(error),
         };
-        // This tells the daemon that there is nothing more to wait for.
-        stream.shutdown().await?;
 
         let mut text = String::new();
         stream.read_to_string(&mut text).await?;

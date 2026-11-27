@@ -208,16 +208,11 @@ impl Config {
     /// Loads a configuration from a file, whose stem names the interface unless the file does.
     /// A relative `wireguard.private_key_file` is resolved against the file's directory.
     pub fn load(path: &Path) -> eyre::Result<Self> {
-        warn_if_world_accessible(path);
-
         let text = fs::read_to_string(path)
             .wrap_err_with(|| format!("failed to read {}", path.display()))?;
         let stem = path.file_stem().and_then(|stem| stem.to_str());
-        let base_dir = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty());
 
-        Self::parse_in(&text, stem, base_dir)
+        Self::parse_in(&text, stem, Some(path))
             .wrap_err_with(|| format!("invalid config {}", path.display()))
     }
 
@@ -230,7 +225,7 @@ impl Config {
     fn parse_in(
         text: &str,
         default_name: Option<&str>,
-        base_dir: Option<&Path>,
+        source_path: Option<&Path>,
     ) -> eyre::Result<Self> {
         // Only the message, as the error's own display quotes the line, which can hold a key.
         let raw: RawConfig = toml::from_str(text).map_err(|e| match e.span() {
@@ -240,6 +235,13 @@ impl Config {
             }
             None => eyre!("{}", e.message()),
         })?;
+
+        if let Some(path) = source_path
+            && (raw.wireguard.private_key.is_some()
+                || raw.peers.iter().any(|peer| peer.preshared_key.is_some()))
+        {
+            warn_if_world_accessible(path);
+        }
 
         let RawInterface {
             name,
@@ -261,6 +263,8 @@ impl Config {
 
         let (addresses, nonexclusive_addresses) = Marked::split(addresses);
         let (attached, nonexclusive_attached) = Marked::split(attached);
+        let attached: Vec<_> = attached.into_iter().map(|prefix| prefix.trunc()).collect();
+        let mesh: Vec<_> = mesh.into_iter().map(|prefix| prefix.trunc()).collect();
         let nonexclusive =
             local_prefixes(&nonexclusive_addresses, &nonexclusive_attached).collect();
 
@@ -275,6 +279,9 @@ impl Config {
              and _=+.-, as wg-quick requires, and not \"all\" or \"default\""
         );
 
+        let base_dir = source_path
+            .and_then(Path::parent)
+            .filter(|parent| !parent.as_os_str().is_empty());
         let private_key = match (private_key, private_key_file) {
             (Some(key), None) => decode_key(&key).wrap_err("invalid wireguard.private_key")?,
             (None, Some(path)) => {
@@ -317,26 +324,25 @@ impl Config {
             );
         }
         let mut seen_attached = HashSet::new();
-        for prefix in &attached {
+        for &prefix in &attached {
             ensure!(
-                !martian_prefix(*prefix),
+                !martian_prefix(prefix),
                 "routing.attached cannot include {prefix}"
             );
-            let truncated = prefix.trunc();
             ensure!(
-                seen_attached.insert(truncated),
-                "routing.attached lists {truncated} twice"
+                seen_attached.insert(prefix),
+                "routing.attached lists {prefix} twice"
             );
             ensure!(
-                !(truncated.prefix_len() == truncated.max_prefix_len()
-                    && seen_addresses.contains(&truncated.addr())),
+                !(prefix.prefix_len() == prefix.max_prefix_len()
+                    && seen_addresses.contains(&prefix.addr())),
                 "routing.attached cannot repeat interface address {}",
-                truncated.addr()
+                prefix.addr()
             );
         }
-        for prefix in &mesh {
+        for &prefix in &mesh {
             ensure!(
-                !martian_prefix(*prefix),
+                !martian_prefix(prefix),
                 "routing.mesh cannot include {prefix}"
             );
             ensure!(
@@ -399,8 +405,8 @@ impl Config {
             private_key,
             listen_port: listen_port.unwrap_or(0),
             reresolve_interval: (reresolve_secs != 0).then(|| Duration::from_secs(reresolve_secs)),
-            mesh: mesh.iter().map(IpNet::trunc).collect(),
-            attached: attached.iter().map(IpNet::trunc).collect(),
+            mesh,
+            attached,
             nonexclusive,
             kernel_routes,
             peers,
@@ -461,9 +467,7 @@ fn parse_endpoint(endpoint: &str) -> eyre::Result<Endpoint> {
     ensure!(port != 0, "{endpoint:?} has an invalid port");
     ensure!(
         !host.is_empty()
-            && !host.contains(':')
-            && !host.contains('[')
-            && !host.contains(']')
+            && !host.contains([':', '[', ']'])
             && !host.chars().any(char::is_whitespace),
         "{endpoint:?} should be host:port"
     );

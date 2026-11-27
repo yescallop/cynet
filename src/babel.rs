@@ -519,12 +519,7 @@ impl RouteTable {
     /// neighbour `from`: routes and prefixes injected with `own_router_id`, for prefixes that
     /// contain the update's prefix or that it contains, but for the route through `from` for its
     /// prefix, which it replaces (see [Duplicate addresses](State#duplicate-addresses)).
-    fn conflicting(
-        &self,
-        from: NeighKey,
-        update: Source,
-        own_router_id: RouterId,
-    ) -> Vec<IpNet> {
+    fn conflicting(&self, from: NeighKey, update: Source, own_router_id: RouterId) -> Vec<IpNet> {
         let mut found = Vec::new();
         let mut look_at = |prefix: IpNet| {
             let entry = &self.prefix_entries[&prefix];
@@ -1244,28 +1239,23 @@ impl State {
     /// Sends a neighbour a scheduled Hello, with an IHU every few Hellos.
     fn send_hello(&mut self, to: NeighKey) {
         let neigh = &mut self.neigh_table[to];
-
-        let mut tlvs = [
-            neigh.hello(Some(self.params.get(IntervalKey::Hello))),
-            Tlv::Pad1,
-        ];
+        let hello = neigh.hello(Some(self.params.get(IntervalKey::Hello)));
+        neigh.hello_seqno += 1;
 
         neigh.hellos_until_ihu -= 1;
-        let tlvs = if neigh.hellos_until_ihu == 0 {
+        let ihu = if neigh.hellos_until_ihu == 0 {
             neigh.hellos_until_ihu = self.params.get(U8Key::HellosPerIhu);
-            tlvs[1] = neigh.ihu(self.params.get(IntervalKey::Ihu));
-            &tlvs
+            Some(neigh.ihu(self.params.get(IntervalKey::Ihu)))
         } else {
-            &tlvs[..1]
+            None
         };
 
-        neigh
-            .packet_buf
-            .put(to, &mut self.outputs, &mut self.timers, &self.params, |e| {
-                e.put_tlvs(tlvs)
-            });
-
-        neigh.hello_seqno += 1;
+        if let Some(ihu) = ihu {
+            let tlvs = [hello, ihu];
+            self.send(Some(to), None, |e| e.put_tlvs(&tlvs));
+        } else {
+            self.send(Some(to), None, |e| e.put_tlv(&hello));
+        }
     }
 
     /// Tells a neighbour at once that this node now hears it, which its link cost needs in order to
@@ -1274,18 +1264,19 @@ impl State {
     /// with a timestamped Hello (RFC 9616 §3.2), so that the neighbour gets an RTT sample as well.
     fn send_unscheduled_ihu(&mut self, to: NeighKey) {
         let neigh = &mut self.neigh_table[to];
-
-        let mut tlvs = [Tlv::Pad1, neigh.ihu(self.params.get(IntervalKey::Ihu))];
-
-        let tlvs = if neigh.origin_receive_timestamps.is_some() {
-            tlvs[0] = neigh.hello(None);
+        let ihu = neigh.ihu(self.params.get(IntervalKey::Ihu));
+        let hello = neigh.origin_receive_timestamps.map(|_| {
+            let hello = neigh.hello(None);
             neigh.hello_seqno += 1;
-            &tlvs[..]
-        } else {
-            &tlvs[1..]
-        };
+            hello
+        });
 
-        self.send(Some(to), Some(Duration::ZERO), |e| e.put_tlvs(tlvs));
+        if let Some(hello) = hello {
+            let tlvs = [hello, ihu];
+            self.send(Some(to), Some(Duration::ZERO), |e| e.put_tlvs(&tlvs));
+        } else {
+            self.send(Some(to), Some(Duration::ZERO), |e| e.put_tlv(&ihu));
+        }
     }
 
     /// Handles a timer that has expired.

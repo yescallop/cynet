@@ -7,6 +7,8 @@ use cynet::{
 };
 use eyre::Context;
 use gotatun::x25519::{PublicKey, StaticSecret};
+use rand::{TryRng, rngs::SysRng};
+use tokio::runtime;
 use tracing_subscriber::EnvFilter;
 
 /// A WireGuard mesh, routed with Babel.
@@ -40,12 +42,13 @@ enum Command {
 /// Returns 32 random octets from the operating system.
 fn random_key() -> eyre::Result<[u8; 32]> {
     let mut key = [0; 32];
-    getrandom::fill(&mut key).map_err(|error| eyre::eyre!("no random numbers: {error}"))?;
+    SysRng
+        .try_fill_bytes(&mut key)
+        .map_err(|error| eyre::eyre!("no random numbers: {error}"))?;
     Ok(key)
 }
 
-#[tokio::main]
-async fn main() -> eyre::Result<()> {
+fn main() -> eyre::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -54,8 +57,19 @@ async fn main() -> eyre::Result<()> {
         .init();
 
     match Cli::parse().command {
-        Command::Run { config } => daemon::run(Config::load(&config)?).await,
-        Command::Show { name } => show::show(name.as_deref()).await,
+        Command::Run { config } => {
+            let config = Config::load(&config)?;
+            runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .wrap_err("failed to start the runtime")?
+                .block_on(daemon::run(config))
+        }
+        Command::Show { name } => runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .wrap_err("failed to start the runtime")?
+            .block_on(show::show(name.as_deref())),
         Command::Genkey => {
             let mut key = random_key()?;
             // Clamped as Curve25519 expects, as `wg genkey` does.

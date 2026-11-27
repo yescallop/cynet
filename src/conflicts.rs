@@ -190,7 +190,11 @@ impl ConflictLog {
         };
         let key = ConflictKey { prefix, seen, from };
 
-        let Some(entry) = self.entries.get_mut(&key) else {
+        let Some(entry) = self
+            .entries
+            .get_mut(&key)
+            .filter(|entry| now.saturating_duration_since(entry.last) < self.expiry)
+        else {
             self.entries.insert(
                 key,
                 Entry {

@@ -18,7 +18,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     sync::mpsc,
     task::{JoinHandle, JoinSet},
-    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
+    time::{Instant, MissedTickBehavior, interval_at, sleep, timeout},
 };
 
 use crate::{
@@ -72,8 +72,6 @@ struct HostPeer {
     public_key: PublicKey,
     host: String,
     port: u16,
-    /// What had been received from it at the last look.
-    last_rx_bytes: usize,
 }
 
 /// A running node, on some transports.
@@ -124,7 +122,8 @@ where
 
         let mut host_peers = Vec::new();
         let mut static_peers = Vec::new();
-        let device_peers = config.peers.iter().map(|peer| {
+        let mut device_peers = Vec::with_capacity(config.peers.len());
+        for peer in &config.peers {
             let mut device_peer = Peer::new(peer.public_key);
             device_peer.preshared_key = peer.preshared_key;
             match &peer.endpoint {
@@ -136,13 +135,11 @@ where
                     public_key: peer.public_key,
                     host: host.clone(),
                     port: *port,
-                    last_rx_bytes: 0,
                 }),
                 None => {}
             }
-            device_peer
-        });
-        let device_peers: Vec<_> = device_peers.collect();
+            device_peers.push(device_peer);
+        }
 
         let device = builder
             .with_private_key(config.private_key.clone())
@@ -274,7 +271,10 @@ async fn handle_outputs<T: DeviceTransports>(
     router: Arc<Router>,
     conflicts: Arc<Mutex<ConflictLog>>,
 ) {
-    let mut expiry_checks = interval(CONFLICT_EXPIRY_CHECK);
+    let mut expiry_checks = interval_at(
+        Instant::now() + CONFLICT_EXPIRY_CHECK,
+        CONFLICT_EXPIRY_CHECK,
+    );
     expiry_checks.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
@@ -346,13 +346,9 @@ fn endpoint_to_set(current: Option<SocketAddr>, resolved: &[SocketAddr]) -> Opti
 enum EndpointUpdate {
     Removed,
     /// Authenticated packets arrived while the lookup was in flight.
-    Active {
-        rx_bytes: usize,
-    },
+    Active(usize),
     /// The peer was still quiet, and its endpoint was updated.
-    Updated {
-        endpoint: SocketAddr,
-    },
+    Updated(SocketAddr),
     /// The peer was still quiet, and already had one of the resolved endpoints.
     Unchanged,
 }
@@ -380,7 +376,7 @@ async fn resolve_peer_endpoint<T: DeviceTransports>(
 async fn resolve_peer_endpoint_with<T, F>(
     device: Arc<Device<T>>,
     inputs: mpsc::Sender<Input<PublicKey>>,
-    mut peer: HostPeer,
+    peer: HostPeer,
     reresolve_interval: Option<Duration>,
     mut lookup: F,
 ) where
@@ -389,6 +385,7 @@ async fn resolve_peer_endpoint_with<T, F>(
 {
     let max_retry_delay = reresolve_interval.unwrap_or(MAX_INITIAL_RETRY_DELAY);
     let mut retry_delay = INITIAL_RETRY_DELAY.min(max_retry_delay);
+    let mut last_rx_bytes = 0;
     let mut added = false;
 
     loop {
@@ -400,8 +397,73 @@ async fn resolve_peer_endpoint_with<T, F>(
         let rx_bytes = stats.stats.rx_bytes;
         let had_endpoint = stats.peer.endpoint.is_some();
 
-        if !needs_lookup(peer.last_rx_bytes, rx_bytes) {
-            peer.last_rx_bytes = rx_bytes;
+        let has_endpoint = if !needs_lookup(last_rx_bytes, rx_bytes) {
+            last_rx_bytes = rx_bytes;
+            true
+        } else {
+            match lookup(&peer.host, peer.port).await {
+                Ok(resolved) if !resolved.is_empty() => {
+                    // Re-read the peer's live state under the write lock, so that a peer that
+                    // roamed while the lookup was in flight does not have its working endpoint
+                    // overwritten.
+                    let update = device
+                        .write(async |device| {
+                            let peers = device.peers().await;
+                            let Some(stats) = (peers.iter())
+                                .find(|stats| stats.peer.public_key == peer.public_key)
+                            else {
+                                return EndpointUpdate::Removed;
+                            };
+                            let rx_bytes = stats.stats.rx_bytes;
+                            if !needs_lookup(last_rx_bytes, rx_bytes) {
+                                return EndpointUpdate::Active(rx_bytes);
+                            }
+                            match endpoint_to_set(stats.peer.endpoint, &resolved) {
+                                Some(endpoint) => {
+                                    device
+                                        .modify_peer(&peer.public_key, |p| {
+                                            p.set_endpoint(Some(endpoint))
+                                        })
+                                        .await;
+                                    EndpointUpdate::Updated(endpoint)
+                                }
+                                None => EndpointUpdate::Unchanged,
+                            }
+                        })
+                        .await;
+
+                    match update {
+                        Ok(EndpointUpdate::Removed) => return,
+                        Ok(EndpointUpdate::Active(rx_bytes)) => {
+                            last_rx_bytes = rx_bytes;
+                            true
+                        }
+                        Ok(EndpointUpdate::Updated(endpoint)) => {
+                            tracing::info!("the endpoint of {} is now {endpoint}", peer.host);
+                            true
+                        }
+                        Ok(EndpointUpdate::Unchanged) => true,
+                        Err(error) => {
+                            tracing::warn!(
+                                "failed to update the endpoint of {}: {error}",
+                                peer.host
+                            );
+                            had_endpoint
+                        }
+                    }
+                }
+                Ok(_) => {
+                    tracing::warn!("{} resolved to no addresses", peer.host);
+                    had_endpoint
+                }
+                Err(error) => {
+                    tracing::warn!("failed to look up {}: {error}", peer.host);
+                    had_endpoint
+                }
+            }
+        };
+
+        if has_endpoint {
             if !added {
                 let _ = inputs.send(Input::AddNeighbour(peer.public_key)).await;
                 added = true;
@@ -410,96 +472,10 @@ async fn resolve_peer_endpoint_with<T, F>(
                 return;
             };
             sleep(period).await;
-            continue;
-        }
-
-        let resolved = match lookup(&peer.host, peer.port).await {
-            Ok(resolved) if !resolved.is_empty() => Some(resolved),
-            Ok(_) => {
-                tracing::warn!("{} resolved to no addresses", peer.host);
-                None
-            }
-            Err(error) => {
-                tracing::warn!("failed to look up {}: {error}", peer.host);
-                None
-            }
-        };
-
-        let has_endpoint = match resolved {
-            Some(resolved) => {
-                // Re-read the peer's live state under the write lock, so that a peer that roamed
-                // while the lookup was in flight does not have its working endpoint overwritten.
-                let update = device
-                    .write(async |device| {
-                        let peers = device.peers().await;
-                        let Some(stats) =
-                            (peers.iter()).find(|stats| stats.peer.public_key == peer.public_key)
-                        else {
-                            return EndpointUpdate::Removed;
-                        };
-                        let rx_bytes = stats.stats.rx_bytes;
-                        if !needs_lookup(peer.last_rx_bytes, rx_bytes) {
-                            return EndpointUpdate::Active { rx_bytes };
-                        }
-                        match endpoint_to_set(stats.peer.endpoint, &resolved) {
-                            Some(endpoint) => {
-                                device
-                                    .modify_peer(&peer.public_key, |p| {
-                                        p.set_endpoint(Some(endpoint))
-                                    })
-                                    .await;
-                                EndpointUpdate::Updated { endpoint }
-                            }
-                            None => EndpointUpdate::Unchanged,
-                        }
-                    })
-                    .await;
-
-                match update {
-                    Ok(EndpointUpdate::Removed) => return,
-                    Ok(EndpointUpdate::Active { rx_bytes }) => {
-                        peer.last_rx_bytes = rx_bytes;
-                        if !added {
-                            let _ = inputs.send(Input::AddNeighbour(peer.public_key)).await;
-                            added = true;
-                        }
-                        true
-                    }
-                    Ok(EndpointUpdate::Updated { endpoint }) => {
-                        tracing::info!("the endpoint of {} is now {endpoint}", peer.host);
-                        if !added {
-                            let _ = inputs.send(Input::AddNeighbour(peer.public_key)).await;
-                            added = true;
-                        }
-                        true
-                    }
-                    Ok(EndpointUpdate::Unchanged) => {
-                        if !added {
-                            let _ = inputs.send(Input::AddNeighbour(peer.public_key)).await;
-                            added = true;
-                        }
-                        true
-                    }
-                    Err(error) => {
-                        tracing::warn!("failed to update the endpoint of {}: {error}", peer.host);
-                        had_endpoint
-                    }
-                }
-            }
-            None => had_endpoint,
-        };
-
-        let delay = if !has_endpoint {
-            let delay = retry_delay;
-            retry_delay = retry_delay.saturating_mul(2).min(max_retry_delay);
-            delay
         } else {
-            let Some(period) = reresolve_interval else {
-                return;
-            };
-            period
-        };
-        sleep(delay).await;
+            sleep(retry_delay).await;
+            retry_delay = retry_delay.saturating_mul(2).min(max_retry_delay);
+        }
     }
 }
 
